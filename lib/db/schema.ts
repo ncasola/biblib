@@ -1,6 +1,6 @@
 import { getViewSelectedFields, sql } from "drizzle-orm"
 import { authenticatedRole } from "drizzle-orm/supabase"
-import { pgSchema, uuid, text, timestamp, date, boolean, integer, smallint, numeric, bigint, jsonb, uniqueIndex, index, check, pgPolicy, foreignKey, primaryKey, customType, type AnyPgColumn } from "drizzle-orm/pg-core"
+import { pgSchema, pgRole, uuid, text, timestamp, date, boolean, integer, smallint, numeric, bigint, jsonb, uniqueIndex, index, check, pgPolicy, foreignKey, primaryKey, customType, type AnyPgColumn } from "drizzle-orm/pg-core"
 import type { Author, Publisher, Book, CatalogueMetadata, CopyVerification, EditionCatalogue, EditionIdentifiers, LibraryData } from "@/lib/types"
 import type { CopyRating, LocationKind, MediaAssetState, MediaKind } from "@/lib/product/contracts"
 import type { ReadingCycleStatus } from "@/lib/product/reading-loans"
@@ -18,7 +18,18 @@ import type { SavedViewFilters } from "@/lib/saved-views"
 const authUsers = pgSchema("auth").table("users", { id: uuid("id").primaryKey().notNull() })
 
 export const biblibSchema = pgSchema("biblib")
-const ownRow = (userIdColumn: AnyPgColumn) => sql`(select auth.uid() = ${userIdColumn})`
+
+/*
+ * D12 (0017): la app conecta como `biblib_app` y, para actuar en nombre de una persona, cambia en cada transacción
+ * a `biblib_user` (lib/db/client.ts), que tiene en `biblib` lo mismo que `authenticated` y nada fuera. Toda política
+ * de cliente va a los dos roles: `authenticated` para Storage y `biblib_user` para la app.
+ */
+export const biblibUserRole = pgRole("biblib_user").existing()
+const SESSION_ROLES = [authenticatedRole, biblibUserRole]
+/** Conexión de la app (D12). Sin persona solo llama a las funciones de servidor y lleva los trabajos en curso. */
+export const biblibAppRole = pgRole("biblib_app").existing()
+// `biblib.request_uid()` (0017) es `auth.uid()` sin salir de `biblib`: `biblib_user` no tiene USAGE en `auth` (D12).
+const ownRow = (userIdColumn: AnyPgColumn) => sql`(select biblib.request_uid() = ${userIdColumn})`
 
 /*
  * U-OPS-03: con la cuenta en eliminación ninguna escritura de cliente pasa la RLS, tampoco con un JWT emitido antes
@@ -28,7 +39,7 @@ const ownRow = (userIdColumn: AnyPgColumn) => sql`(select auth.uid() = ${userIdC
 type WriteCommand = "insert" | "update" | "delete"
 const activeAccount = sql`(select biblib.account_write_allowed())`
 const activeAccountPolicies = (name: string, commands: readonly WriteCommand[]) => commands.map((command) => pgPolicy(`${name}_${command}_active`, {
-  as: "restrictive", for: command, to: authenticatedRole,
+  as: "restrictive", for: command, to: SESSION_ROLES,
   ...(command === "insert" ? { withCheck: activeAccount } : command === "update" ? { using: activeAccount, withCheck: activeAccount } : { using: activeAccount }),
 }))
 const ALL_WRITES = ["insert", "update", "delete"] as const
@@ -49,10 +60,10 @@ export const savedBookViews = biblibSchema.table("saved_book_views", {
   // aplanado, de modo que db:restore:verify veía una restricción distinta del origen.
   check("saved_book_views_name_check", sql`length(btrim(${table.name})) >= 1 and length(btrim(${table.name})) <= 80 and ${table.name} = btrim(${table.name})`),
   check("saved_book_views_filters_check", sql`biblib.saved_view_filters_valid(${table.filters})`),
-  pgPolicy("saved_book_views_select_own", { for: "select", to: authenticatedRole, using: ownRow(table.userId) }),
-  pgPolicy("saved_book_views_insert_own", { for: "insert", to: authenticatedRole, withCheck: ownRow(table.userId) }),
-  pgPolicy("saved_book_views_update_own", { for: "update", to: authenticatedRole, using: ownRow(table.userId), withCheck: ownRow(table.userId) }),
-  pgPolicy("saved_book_views_delete_own", { for: "delete", to: authenticatedRole, using: ownRow(table.userId) }),
+  pgPolicy("saved_book_views_select_own", { for: "select", to: SESSION_ROLES, using: ownRow(table.userId) }),
+  pgPolicy("saved_book_views_insert_own", { for: "insert", to: SESSION_ROLES, withCheck: ownRow(table.userId) }),
+  pgPolicy("saved_book_views_update_own", { for: "update", to: SESSION_ROLES, using: ownRow(table.userId), withCheck: ownRow(table.userId) }),
+  pgPolicy("saved_book_views_delete_own", { for: "delete", to: SESSION_ROLES, using: ownRow(table.userId) }),
   ...activeAccountPolicies("saved_book_views", ALL_WRITES),
 ]).enableRLS()
 
@@ -77,23 +88,23 @@ export const shelves = biblibSchema.table(
       .where(sql`${table.isDefault} = true`),
     pgPolicy("shelves_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
     pgPolicy("shelves_insert_own", {
       for: "insert",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       withCheck: ownRow(table.userId),
     }),
     pgPolicy("shelves_update_own", {
       for: "update",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: sql`${ownRow(table.userId)} and not ${table.isDefault}`,
       withCheck: sql`${ownRow(table.userId)} and not ${table.isDefault}`,
     }),
     pgPolicy("shelves_delete_own", {
       for: "delete",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: sql`${ownRow(table.userId)} and not ${table.isDefault}`,
     }),
     ...activeAccountPolicies("shelves", ALL_WRITES),
@@ -148,13 +159,13 @@ export const booksLegacy = biblibSchema.table(
  * legacy, al ejemplar. Una obra solo existe con evidencia explícita (archivo v2 o una decisión de la
  * persona): la migración no la deduce de títulos parecidos.
  */
-// `user_id = (select auth.uid())`: el uid se evalúa una vez (InitPlan) y no por fila, en las tablas que crecen con la colección.
-const ownCopyRow = (userIdColumn: AnyPgColumn) => sql`${userIdColumn} = (select auth.uid())`
+// `user_id = (select biblib.request_uid())`: el uid se evalúa una vez (InitPlan) y no por fila, en las tablas que crecen con la colección.
+const ownCopyRow = (userIdColumn: AnyPgColumn) => sql`${userIdColumn} = (select biblib.request_uid())`
 const ownPolicies = (name: string, userIdColumn: AnyPgColumn) => [
-  pgPolicy(`${name}_select_own`, { for: "select", to: authenticatedRole, using: ownCopyRow(userIdColumn) }),
-  pgPolicy(`${name}_insert_own`, { for: "insert", to: authenticatedRole, withCheck: ownCopyRow(userIdColumn) }),
-  pgPolicy(`${name}_update_own`, { for: "update", to: authenticatedRole, using: ownCopyRow(userIdColumn), withCheck: ownCopyRow(userIdColumn) }),
-  pgPolicy(`${name}_delete_own`, { for: "delete", to: authenticatedRole, using: ownCopyRow(userIdColumn) }),
+  pgPolicy(`${name}_select_own`, { for: "select", to: SESSION_ROLES, using: ownCopyRow(userIdColumn) }),
+  pgPolicy(`${name}_insert_own`, { for: "insert", to: SESSION_ROLES, withCheck: ownCopyRow(userIdColumn) }),
+  pgPolicy(`${name}_update_own`, { for: "update", to: SESSION_ROLES, using: ownCopyRow(userIdColumn), withCheck: ownCopyRow(userIdColumn) }),
+  pgPolicy(`${name}_delete_own`, { for: "delete", to: SESSION_ROLES, using: ownCopyRow(userIdColumn) }),
   ...activeAccountPolicies(name, ALL_WRITES),
 ]
 
@@ -319,7 +330,7 @@ export const modelMigrationReport = biblibSchema.table("model_migration_report",
   index("model_migration_report_user_idx").on(table.userId, table.migration, table.kind),
   check("model_migration_report_kind_check", sql`${table.kind} in ('summary', 'normalized', 'invalid', 'conflict', 'grouped')`),
   check("model_migration_report_details_check", sql`jsonb_typeof(${table.details}) = 'object'`),
-  pgPolicy("model_migration_report_select_own", { for: "select", to: authenticatedRole, using: ownCopyRow(table.userId) }),
+  pgPolicy("model_migration_report_select_own", { for: "select", to: SESSION_ROLES, using: ownCopyRow(table.userId) }),
 ]).enableRLS()
 
 const xid8 = customType<{ data: string; driverData: string }>({ dataType: () => "xid8" })
@@ -343,7 +354,7 @@ export const libraryState = biblibSchema.table(
   (table) => [
     pgPolicy("library_state_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
   ],
@@ -383,17 +394,17 @@ export const importPreviews = biblibSchema.table(
     foreignKey({ name: "import_previews_owner_snapshot_fk", columns: [table.userId, table.snapshotId], foreignColumns: [librarySnapshots.userId, librarySnapshots.id] }).onDelete("cascade"),
     pgPolicy("import_previews_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
     pgPolicy("import_previews_insert_own", {
       for: "insert",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       withCheck: ownRow(table.userId),
     }),
     pgPolicy("import_previews_delete_own", {
       for: "delete",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
     ...activeAccountPolicies("import_previews", ["insert", "delete"]),
@@ -433,12 +444,12 @@ export const libraryOperations = biblibSchema.table(
     check("library_operations_digest_check", sql`${table.inputDigest} ~ '^[0-9a-f]{64}$'`),
     pgPolicy("library_operations_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
     pgPolicy("library_operations_insert_own", {
       for: "insert",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       withCheck: ownRow(table.userId),
     }),
     ...activeAccountPolicies("library_operations", ["insert"]),
@@ -581,12 +592,12 @@ export const cataloguePrivateCache = biblibSchema.table(
     check("catalogue_private_cache_expiry_check", sql`${table.expiresAt} > ${table.fetchedAt}`),
     pgPolicy("catalogue_private_cache_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.ownerId),
     }),
     pgPolicy("catalogue_private_cache_delete_own", {
       for: "delete",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.ownerId),
     }),
     ...activeAccountPolicies("catalogue_private_cache", ["delete"]),
@@ -622,7 +633,7 @@ export const accountLifecycle = biblibSchema.table(
     check("account_lifecycle_state_check", sql`${table.state} in ('active', 'blocked', 'deleting')`),
     pgPolicy("account_lifecycle_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
   ],
@@ -724,11 +735,17 @@ export const libraryJobs = biblibSchema.table(
     check("library_jobs_attempts_check", sql`${table.attempts} >= 0 and ${table.fencingNumber} >= 0`),
     pgPolicy("library_jobs_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
+    // D12 (0017): el ejecutor (biblib_app, sin persona) lee el trabajo reclamado y lo cierra mientras está en curso.
+    pgPolicy("library_jobs_runner_select", { for: "select", to: biblibAppRole, using: sql`true` }),
+    pgPolicy("library_jobs_runner_update", { for: "update", to: biblibAppRole, using: sql`${table.state} = 'running'`, withCheck: sql`true` }),
   ],
 ).enableRLS()
+
+const runningJobOf = (jobId: AnyPgColumn, userId: AnyPgColumn) =>
+  sql`exists (select 1 from biblib.library_jobs as j where j.id = ${jobId} and j.user_id = ${userId} and j.state = 'running')`
 
 /** Elemento de un trabajo: único por (trabajo, clave, fase), con versión de destino y resultado durable. */
 export const libraryJobItems = biblibSchema.table(
@@ -760,9 +777,13 @@ export const libraryJobItems = biblibSchema.table(
     check("library_job_items_attempts_check", sql`${table.attempts} >= 0`),
     pgPolicy("library_job_items_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
+    // D12 (0017): el ejecutor crea y actualiza elementos solo de un trabajo en curso del mismo dueño.
+    pgPolicy("library_job_items_runner_select", { for: "select", to: biblibAppRole, using: sql`true` }),
+    pgPolicy("library_job_items_runner_insert", { for: "insert", to: biblibAppRole, withCheck: runningJobOf(table.jobId, table.userId) }),
+    pgPolicy("library_job_items_runner_update", { for: "update", to: biblibAppRole, using: runningJobOf(table.jobId, table.userId), withCheck: runningJobOf(table.jobId, table.userId) }),
   ],
 ).enableRLS()
 
@@ -811,7 +832,7 @@ export const librarySnapshots = biblibSchema.table(
     check("library_snapshots_expiry_check", sql`${table.expiresAt} > ${table.createdAt}`),
     pgPolicy("library_snapshots_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
   ],
@@ -839,7 +860,7 @@ export const librarySnapshotChunks = biblibSchema.table(
     check("library_snapshot_chunks_digest_check", sql`${table.digest} ~ '^[0-9a-f]{64}$'`),
     pgPolicy("library_snapshot_chunks_select_own", {
       for: "select",
-      to: authenticatedRole,
+      to: SESSION_ROLES,
       using: ownRow(table.userId),
     }),
   ],
@@ -918,10 +939,10 @@ export const importSessions = biblibSchema.table(
     check("import_sessions_prepared_check", sql`${table.state} not in ('prepared', 'committed') or ${table.previewId} is not null`),
     check("import_sessions_committed_check", sql`(${table.state} = 'committed') = (${table.operationId} is not null)`),
     check("import_sessions_expiry_check", sql`${table.expiresAt} > ${table.createdAt}`),
-    pgPolicy("import_sessions_select_own", { for: "select", to: authenticatedRole, using: ownRow(table.userId) }),
-    pgPolicy("import_sessions_insert_own", { for: "insert", to: authenticatedRole, withCheck: ownRow(table.userId) }),
-    pgPolicy("import_sessions_update_own", { for: "update", to: authenticatedRole, using: ownRow(table.userId), withCheck: ownRow(table.userId) }),
-    pgPolicy("import_sessions_delete_own", { for: "delete", to: authenticatedRole, using: ownRow(table.userId) }),
+    pgPolicy("import_sessions_select_own", { for: "select", to: SESSION_ROLES, using: ownRow(table.userId) }),
+    pgPolicy("import_sessions_insert_own", { for: "insert", to: SESSION_ROLES, withCheck: ownRow(table.userId) }),
+    pgPolicy("import_sessions_update_own", { for: "update", to: SESSION_ROLES, using: ownRow(table.userId), withCheck: ownRow(table.userId) }),
+    pgPolicy("import_sessions_delete_own", { for: "delete", to: SESSION_ROLES, using: ownRow(table.userId) }),
     ...activeAccountPolicies("import_sessions", ALL_WRITES),
   ],
 ).enableRLS()
@@ -953,10 +974,10 @@ export const importSessionParts = biblibSchema.table(
     check("import_session_parts_sha_check", sql`${table.sha256} ~ '^[0-9a-f]{64}$'`),
     check("import_session_parts_state_check", sql`${table.state} in ('pending', 'received', 'validated')`),
     check("import_session_parts_format_check", sql`${table.formatVersion} is null or ${table.formatVersion} in (1, 2)`),
-    pgPolicy("import_session_parts_select_own", { for: "select", to: authenticatedRole, using: ownRow(table.userId) }),
-    pgPolicy("import_session_parts_insert_own", { for: "insert", to: authenticatedRole, withCheck: ownRow(table.userId) }),
-    pgPolicy("import_session_parts_update_own", { for: "update", to: authenticatedRole, using: ownRow(table.userId), withCheck: ownRow(table.userId) }),
-    pgPolicy("import_session_parts_delete_own", { for: "delete", to: authenticatedRole, using: ownRow(table.userId) }),
+    pgPolicy("import_session_parts_select_own", { for: "select", to: SESSION_ROLES, using: ownRow(table.userId) }),
+    pgPolicy("import_session_parts_insert_own", { for: "insert", to: SESSION_ROLES, withCheck: ownRow(table.userId) }),
+    pgPolicy("import_session_parts_update_own", { for: "update", to: SESSION_ROLES, using: ownRow(table.userId), withCheck: ownRow(table.userId) }),
+    pgPolicy("import_session_parts_delete_own", { for: "delete", to: SESSION_ROLES, using: ownRow(table.userId) }),
     ...activeAccountPolicies("import_session_parts", ALL_WRITES),
   ],
 ).enableRLS()
@@ -980,9 +1001,9 @@ export const importSessionChunks = biblibSchema.table(
     check("import_session_chunks_ordinal_check", sql`${table.ordinal} >= 0 and ${table.ordinal} < 32`),
     check("import_session_chunks_size_check", sql`${table.byteLength} >= 1 and ${table.byteLength} <= 262144 and octet_length(${table.bytes}) = ${table.byteLength}`),
     check("import_session_chunks_sha_check", sql`${table.sha256} = encode(sha256(${table.bytes}), 'hex')`),
-    pgPolicy("import_session_chunks_select_own", { for: "select", to: authenticatedRole, using: ownRow(table.userId) }),
-    pgPolicy("import_session_chunks_insert_own", { for: "insert", to: authenticatedRole, withCheck: ownRow(table.userId) }),
-    pgPolicy("import_session_chunks_delete_own", { for: "delete", to: authenticatedRole, using: ownRow(table.userId) }),
+    pgPolicy("import_session_chunks_select_own", { for: "select", to: SESSION_ROLES, using: ownRow(table.userId) }),
+    pgPolicy("import_session_chunks_insert_own", { for: "insert", to: SESSION_ROLES, withCheck: ownRow(table.userId) }),
+    pgPolicy("import_session_chunks_delete_own", { for: "delete", to: SESSION_ROLES, using: ownRow(table.userId) }),
     ...activeAccountPolicies("import_session_chunks", ["insert", "delete"]),
   ],
 ).enableRLS()
@@ -1018,9 +1039,9 @@ export const importSessionRows = biblibSchema.table(
     check("import_session_rows_issues_check", sql`${table.issues} is null or (jsonb_typeof(${table.issues}) = 'array' and jsonb_array_length(${table.issues}) <= 50)`),
     check("import_session_rows_key_check", sql`length(${table.rowKey}) between 1 and 200`),
     check("import_session_rows_data_check", sql`jsonb_typeof(${table.data}) = 'object'`),
-    pgPolicy("import_session_rows_select_own", { for: "select", to: authenticatedRole, using: ownRow(table.userId) }),
-    pgPolicy("import_session_rows_insert_own", { for: "insert", to: authenticatedRole, withCheck: ownRow(table.userId) }),
-    pgPolicy("import_session_rows_delete_own", { for: "delete", to: authenticatedRole, using: ownRow(table.userId) }),
+    pgPolicy("import_session_rows_select_own", { for: "select", to: SESSION_ROLES, using: ownRow(table.userId) }),
+    pgPolicy("import_session_rows_insert_own", { for: "insert", to: SESSION_ROLES, withCheck: ownRow(table.userId) }),
+    pgPolicy("import_session_rows_delete_own", { for: "delete", to: SESSION_ROLES, using: ownRow(table.userId) }),
     ...activeAccountPolicies("import_session_rows", ["insert", "delete"]),
   ],
 ).enableRLS()
@@ -1083,7 +1104,7 @@ export const coverAssets = biblibSchema.table("cover_assets", {
   check("cover_assets_ready_check", sql`${table.state} = 'quarantine' or (${table.storageKey} is not null and ${table.sha256} is not null and ${table.mime} = 'image/webp' and ${table.width} is not null and ${table.height} is not null and ${table.bytes} is not null)`),
   check("cover_assets_quarantine_check", sql`${table.state} <> 'quarantine' or ${table.expiresAt} is not null`),
   check("cover_assets_attach_check", sql`(${table.attachBookId} is null) = (${table.attachBookVersion} is null)`),
-  pgPolicy("cover_assets_select_own", { for: "select", to: authenticatedRole, using: ownRow(table.userId) }),
+  pgPolicy("cover_assets_select_own", { for: "select", to: SESSION_ROLES, using: ownRow(table.userId) }),
 ]).enableRLS()
 
 /*
@@ -1094,9 +1115,9 @@ export const coverAssets = biblibSchema.table("cover_assets", {
  * mapeo CSV no. Contrato completo: docs/spec-pendientes/contratos-o13.md.
  */
 const ownWrites = (name: string, commands: readonly WriteCommand[], userIdColumn: AnyPgColumn) => [
-  pgPolicy(`${name}_select_own`, { for: "select", to: authenticatedRole, using: ownCopyRow(userIdColumn) }),
+  pgPolicy(`${name}_select_own`, { for: "select", to: SESSION_ROLES, using: ownCopyRow(userIdColumn) }),
   ...commands.map((command) => pgPolicy(`${name}_${command}_own`, {
-    for: command, to: authenticatedRole,
+    for: command, to: SESSION_ROLES,
     ...(command === "insert" ? { withCheck: ownCopyRow(userIdColumn) } : command === "update" ? { using: ownCopyRow(userIdColumn), withCheck: ownCopyRow(userIdColumn) } : { using: ownCopyRow(userIdColumn) }),
   })),
   ...activeAccountPolicies(name, commands),
@@ -1135,7 +1156,7 @@ export const mediaAssets = biblibSchema.table("media_assets", {
   check("media_assets_size_check", sql`(${table.bytes} is null or (${table.bytes} >= 1 and ${table.bytes} <= case when ${table.kind} = 'avatar' then 1048576 else 5242880 end)) and (${table.width} is null or (${table.width} >= 1 and ${table.width} <= case when ${table.kind} = 'avatar' then 1024 else 4096 end)) and (${table.height} is null or (${table.height} >= 1 and ${table.height} <= case when ${table.kind} = 'avatar' then 1024 else 4096 end))`),
   check("media_assets_ready_check", sql`${table.state} = 'quarantine' or (${table.sha256} is not null and ${table.mime} = 'image/webp' and ${table.width} is not null and ${table.height} is not null and ${table.bytes} is not null and ${table.expiresAt} is null)`),
   check("media_assets_quarantine_check", sql`${table.state} <> 'quarantine' or ${table.expiresAt} is not null`),
-  pgPolicy("media_assets_select_own", { for: "select", to: authenticatedRole, using: ownCopyRow(table.userId) }),
+  pgPolicy("media_assets_select_own", { for: "select", to: SESSION_ROLES, using: ownCopyRow(table.userId) }),
 ]).enableRLS()
 
 /** Perfil privado (U-EXP-06): el avatar propio sin tocar la metadata OAuth de Google. Una fila por cuenta. */

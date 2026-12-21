@@ -14,6 +14,8 @@ import { acquireLock, readState, writeState } from "../lib/state.mjs"
 import { applySuppressions, mergeSuppressions, readMarks, readSuppressions, readSuppressionsFile } from "../lib/suppressions.mjs"
 import { registeredDatabase } from "./backup-local.mjs"
 import { readFixtureStore, writeFixtureStore } from "./fixture-store.mjs"
+import { enableLocalAppLogin } from "./app-role.mjs"
+import { citesD12Roles, d12RolesSql } from "./d12-roles.mjs"
 import { loadJournal } from "./journal-guard.mjs"
 import { acquireMigrationLock, releaseMigrationLock } from "./migrate.mjs"
 import { assertResetIdentity } from "./reset-local.mjs"
@@ -323,7 +325,12 @@ export async function runRestore(options, deps = {}) {
     await (deps.applySql ?? applySql)(stack, db, backup.auth, "auth", options.signal)
     save("auth", "passed")
     save("domain", "running")
+    // Un volcado posterior a 0017 cita biblib_app/biblib_user, que son del clúster: si el stack no los tiene, se crean
+    // como en la migración (sin login: se lo da enableLocalAppLogin al terminar la fase).
+    if (citesD12Roles(backup.domain)) await (deps.applySql ?? applySql)(stack, db, d12RolesSql(), "domain", options.signal)
     await (deps.applySql ?? applySql)(stack, db, backup.domain, "domain", options.signal)
+    // El stack local conecta como biblib_app (D12): con roles recién creados, sin login hasta aquí. Nada si es anterior a 0017.
+    await enableLocalAppLogin(sql, values.SUPABASE_DB_URL)
     save("domain", "passed")
 
     save("storage", "running")

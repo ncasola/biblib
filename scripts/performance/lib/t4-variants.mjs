@@ -17,9 +17,9 @@ const PROXY_SESSION_ONLY = "const { data: { session }, error } = await supabase.
 const RLS_SETUP = [
   "    await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true)`)",
   "    await tx.execute(sql`select set_config('request.jwt.claim.sub', ${userId}, true)`)",
-  "    await tx.execute(sql`set local role authenticated`)",
+  "    await tx.execute(sql`set local role biblib_user`)",
 ].join("\n")
-const RLS_SETUP_ONE = "    await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true), set_config('request.jwt.claim.sub', ${userId}, true), set_config('role', 'authenticated', true)`)"
+const RLS_SETUP_ONE = "    await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true), set_config('request.jwt.claim.sub', ${userId}, true), set_config('role', ${SESSION_ROLE}, true)`)"
 const SUMMARY_ENSURE = "export async function getLibrarySummaryAction() {\n  const userId = await getRequiredUserId()\n  return withRlsContext(userId, async (tx) => {\n    await ensureDefaultShelf(tx, userId)\n"
 const SUMMARY_NO_ENSURE = "export async function getLibrarySummaryAction() {\n  const userId = await getRequiredUserId()\n  return withRlsContext(userId, async (tx) => {\n"
 const SUMMARY_SHELVES = "    const [shelfTotals] = await tx.select({ totalShelves: count() }).from(shelves).where(eq(shelves.userId, userId))\n"

@@ -16,6 +16,7 @@ import { assertSupportedTarget, closeConnection, connect, connectionError, drizz
 import { withRemoteEnvFile } from "./remote-env.mjs"
 import { assertReceiptMatchesDatabase, connectRemote, dataPreflight, describeRemote, isRemoteTarget, platformFingerprint, probeRemote, remoteConnectionError, validateBackupReceipt } from "./remote-preflight.mjs"
 import { analyzeAdoption, applyAdoption } from "./adopt.mjs"
+import { enableLocalAppLogin } from "./app-role.mjs"
 
 // Clave del bloqueo consultivo común a todos los runners de esquema de BibLib
 // (migrate local, bootstrap y, en U-INF-06/07, reset y promoción).
@@ -187,6 +188,8 @@ export async function migrateWithPlan({ plan: planFile, expectProject, expectPla
   }
   try {
     const report = await applyPlan(sql, { plan, journal, migrationsDir, signal })
+    // D12: en local la app conecta como biblib_app (0017), con una contraseña que solo vale en este stack.
+    await enableLocalAppLogin(sql, resolved.target.env().SUPABASE_DB_URL)
     return { code: EXIT.OK, result: receipt({ code: EXIT.OK, ...report }) }
   } catch (error) {
     if (signal?.aborted) fail(EXIT.INTERRUPTED, "migración", "Interrupción solicitada: la transacción se revierte al cerrar la conexión; comprueba el estado con db:status:local.")

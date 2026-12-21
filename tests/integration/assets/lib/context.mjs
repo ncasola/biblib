@@ -11,6 +11,7 @@ import { readFixtureStore } from "../../../../scripts/db/fixture-store.mjs"
 import { closeConnection, connect } from "../../../../scripts/db/target.mjs"
 import { callAction, cookieHeader, decodeActionResponse, get, loadActions } from "../../lib/app.mjs"
 import { signInFixture } from "../../support/session.mjs"
+import { appDatabaseUrl } from "../../../../scripts/db/environment.mjs"
 
 // Contexto del grupo assets (U-DAT-10): Postgres, GoTrue, Storage y app reales del perfil scratch o
 // test, cuentas A/B del seed, sus sesiones (cookies para las acciones y clientes Storage con su JWT) y
@@ -178,7 +179,7 @@ export async function assetsContext() {
       return new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [path.join(REPO_ROOT, "tests", "integration", "assets", "lib", "worker.mjs"), JSON.stringify(task)], {
           cwd: REPO_ROOT, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-          env: { ...process.env, BIBLIB_ASSETS_TEST_DB_URL: env.SUPABASE_DB_URL, BIBLIB_ASSETS_TEST_SUPABASE_URL: env.SUPABASE_URL, BIBLIB_ASSETS_TEST_ANON_KEY: env.SUPABASE_ANON_KEY, BIBLIB_ASSETS_TEST_TOKEN: session.session.access_token },
+          env: { ...process.env, BIBLIB_ASSETS_TEST_DB_URL: appDatabaseUrl(env.SUPABASE_DB_URL), BIBLIB_ASSETS_TEST_SUPABASE_URL: env.SUPABASE_URL, BIBLIB_ASSETS_TEST_ANON_KEY: env.SUPABASE_ANON_KEY, BIBLIB_ASSETS_TEST_TOKEN: session.session.access_token },
         })
         let out = ""
         child.stdout.on("data", (data) => { out += data })

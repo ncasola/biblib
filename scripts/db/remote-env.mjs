@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { BiblibError, EXIT } from "../lib/exit-codes.mjs"
+import { APP_DB_ROLE } from "./environment.mjs"
 import { REPO_ROOT } from "../lib/profiles.mjs"
 
 // Configuración privada del destino remoto para los comandos de promoción (`db:*:preprod|prod`).
@@ -83,6 +84,10 @@ export function remoteEnvFromVercel(target, pulled, { root = REPO_ROOT } = {}) {
     db = new URL(dbUrl)
   } catch { fail(EXIT.INVALID_ARGS, "Las URL de Supabase descargadas de Vercel no son válidas.") }
   if (!ref) fail(EXIT.INVALID_ARGS, "NEXT_PUBLIC_SUPABASE_URL no tiene la forma https://<ref>.supabase.co.")
+  // Desde D12 (0017) la URL de la app es la de biblib_app, que no puede migrar: la administrativa se escribe a mano.
+  if (decodeURIComponent(db.username).split(".")[0] === APP_DB_ROLE) {
+    fail(EXIT.INVALID_ARGS, `SUPABASE_DB_URL de Vercel es la de la app (${APP_DB_ROLE}), no la administrativa: escribe a mano la de postgres en ${relative(root, remoteEnvFile(target, root))} (docs/operacion/usuario-de-base.md).`)
+  }
   const notes = []
   if (POOLER_HOST.test(db.hostname) && db.port === "6543") {
     db.port = "5432"

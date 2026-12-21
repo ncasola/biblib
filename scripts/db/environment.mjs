@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, createHmac } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { closeSync, existsSync, lstatSync, openSync, readSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
@@ -151,7 +151,10 @@ export function loadTarget(target, { profile, env = process.env, cwd = REPO_ROOT
   } else if (target === "preprod" || target === "prod") {
     const ref = selected.BIBLIB_EXPECT_PROJECT_REF
     if (!ref || !/^[a-z0-9-]+$/.test(ref)) fail("Falta BIBLIB_EXPECT_PROJECT_REF válido para el objetivo remoto.", EXIT.INVALID_ARGS)
-    if (api.origin !== `https://${ref}.supabase.co` || !(db.hostname === `db.${ref}.supabase.co` || (db.hostname.endsWith(".pooler.supabase.com") && db.username === `postgres.${ref}`))) {
+    // En el pooler, el usuario lleva la referencia: postgres.<ref> (operación) o biblib_app.<ref> (la app desde D12, 0017).
+    // Las promociones exigen además postgres en su propio preflight (remote-preflight.mjs).
+    const pooled = db.hostname.endsWith(".pooler.supabase.com") && [`postgres.${ref}`, `${APP_DB_ROLE}.${ref}`].includes(decodeURIComponent(db.username))
+    if (api.origin !== `https://${ref}.supabase.co` || !(db.hostname === `db.${ref}.supabase.co` || pooled)) {
       fail("La identidad inyectada no corresponde a la referencia de proyecto esperada.")
     }
     project = ref
@@ -203,7 +206,29 @@ export const APP_EXCLUDED_KEYS = Object.freeze(["SUPABASE_SERVICE_ROLE_KEY"])
 export function appEnv(ctx) {
   const env = childEnv(ctx)
   for (const key of APP_EXCLUDED_KEYS) env[key] = ""
+  // D12: en local y test la app conecta como en producción, con su usuario y no como postgres.
+  if (["local", "test"].includes(ctx.target) && env.SUPABASE_DB_URL) env.SUPABASE_DB_URL = appDatabaseUrl(env.SUPABASE_DB_URL)
   return env
+}
+
+// D12 (0017): usuario de conexión de la app. En remoto su contraseña la pone el dueño (docs/operacion/usuario-de-base.md).
+export const APP_DB_ROLE = "biblib_app"
+
+/**
+ * Contraseña LOCAL de biblib_app: HMAC de la URL administrativa del stack (127.0.0.1, puerto del perfil). Vale solo en
+ * ese stack, la fija db:migrate:local (scripts/db/app-role.mjs) y nunca se usa fuera de 127.0.0.1.
+ */
+export function localAppPassword(adminUrl) {
+  return createHmac("sha256", String(adminUrl)).update("biblib.local.app.v1").digest("hex")
+}
+
+/** URL local de la app: la administrativa del stack con el usuario biblib_app. Solo para 127.0.0.1. */
+export function appDatabaseUrl(adminUrl) {
+  const url = new URL(adminUrl)
+  if (url.hostname !== "127.0.0.1") fail("La URL local de biblib_app solo se deriva de un stack en 127.0.0.1.")
+  url.username = APP_DB_ROLE
+  url.password = localAppPassword(adminUrl)
+  return url.toString()
 }
 
 export function writeLocalEnvFile(ctx) {

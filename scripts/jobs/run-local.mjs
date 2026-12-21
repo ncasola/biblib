@@ -3,7 +3,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { BiblibError, EXIT } from "../lib/exit-codes.mjs"
 import { getProfile } from "../lib/profiles.mjs"
-import { loadTarget } from "../db/environment.mjs"
+import { appDatabaseUrl, loadTarget } from "../db/environment.mjs"
 
 // pnpm jobs:run:local [--profile main|scratch|test] [--once] [--interval-ms N] — U-DAT-03.
 // Ejecutor local de trabajos: llama a la entrada interna de la app del perfil (arrancada con
@@ -54,7 +54,8 @@ export async function main(argv = process.argv.slice(2), { env = process.env, ou
     const options = parseArgs(argv)
     if (env.BIBLIB_TARGET && env.BIBLIB_TARGET !== "local") throw new BiblibError(EXIT.IDENTITY_MISMATCH, "objetivo", "El ejecutor local solo admite BIBLIB_TARGET=local.")
     const target = loadTarget("local", { profile: options.profile })
-    const token = runnerToken({ ...target.env(), BIBLIB_JOBS_RUNNER_SECRET: env.BIBLIB_JOBS_RUNNER_SECRET })
+    // La app local conecta como biblib_app (D12): su token sale de esa URL, no de la administrativa.
+    const token = runnerToken({ SUPABASE_DB_URL: appDatabaseUrl(target.env().SUPABASE_DB_URL), BIBLIB_JOBS_RUNNER_SECRET: env.BIBLIB_JOBS_RUNNER_SECRET })
     if (!token) throw new BiblibError(EXIT.MISSING_REQUIREMENT, "token", "No se pudo derivar el token del ejecutor (falta la conexión del perfil o el secreto es demasiado corto).")
     const app = getProfile(options.profile).app
     const url = `http://${app.host}:${app.port}/api/internal/jobs/run`

@@ -53,6 +53,7 @@
     "db:migrate:prod": "node scripts/db/migrate.mjs apply prod",
     "db:adopt:preprod": "node scripts/db/adopt.mjs preprod",
     "db:adopt:prod": "node scripts/db/adopt.mjs prod",
+    "db:app-role:prod": "node scripts/db/app-role-remote.mjs prod",
     "build:preprod": "node scripts/next-target.mjs build preprod",
     "build:prod": "node scripts/next-target.mjs build prod",
     "ci:release": "node scripts/ci/release.mjs",
