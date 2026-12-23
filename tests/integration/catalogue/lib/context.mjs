@@ -9,6 +9,7 @@ import { REPO_ROOT } from "../../../../scripts/lib/profiles.mjs"
 import { loadCensus, resolveSeedTarget } from "../../../../scripts/db/seed-local.mjs"
 import { readFixtureStore } from "../../../../scripts/db/fixture-store.mjs"
 import { closeConnection, connect } from "../../../../scripts/db/target.mjs"
+import { appDatabaseUrl } from "../../../../scripts/db/environment.mjs"
 
 // Contexto del grupo catalogue (U-DAT-05): Postgres real del perfil scratch o test, cuentas A/B del
 // seed y procesos Node independientes que ejecutan el gateway compilado. Sin red externa: cada
@@ -83,7 +84,8 @@ export function fakeIsbn(n) {
  */
 export function runWorker(ctx, task, { dbUrl } = {}) {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, BIBLIB_CATALOGUE_TEST_DB_URL: dbUrl ?? ctx.env.SUPABASE_DB_URL }
+    // El gateway usa la conexión de la app (biblib_app, D12), no la administrativa.
+    const env = { ...process.env, BIBLIB_CATALOGUE_TEST_DB_URL: dbUrl ?? appDatabaseUrl(ctx.env.SUPABASE_DB_URL) }
     const child = spawn(process.execPath, [WORKER, JSON.stringify({ scope: ctx.scope, ...task })], { cwd: REPO_ROOT, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
     let out = ""
     let err = ""

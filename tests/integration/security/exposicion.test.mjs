@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import { after, before, test } from "node:test"
+import postgres from "postgres"
+import { appDatabaseUrl } from "../../../scripts/db/environment.mjs"
 import { securityContext } from "./lib/context.mjs"
 
 // U-OPS-04 · Exposición de datos: la Data API no publica biblib ni biblib_migrations, y los grants de anon y
@@ -105,4 +107,32 @@ test("GraphQL no publica el esquema de BibLib", async () => {
   })
   const text = await response.text()
   assert.doesNotMatch(text, /booksCollection|shelvesCollection|library_jobs/i)
+})
+
+// D12 (0017): la app conecta como biblib_app (login local derivado del stack) y actúa como biblib_user por persona.
+test("biblib_app no ve nada fuera de biblib, no puede ser otro rol y solo ve datos con la persona de biblib_user", async () => {
+  const app = postgres(appDatabaseUrl(ctx.env.SUPABASE_DB_URL), { max: 1, prepare: false, onnotice: () => {}, connection: { application_name: "biblib-security-d12" } })
+  const denied = async (query) => assert.equal(await query().then(() => "permitido", (error) => error.code), "42501")
+  try {
+    const [who] = await app`select current_user::text as role,
+        has_schema_privilege('auth', 'USAGE') as auth, has_schema_privilege('storage', 'USAGE') as storage,
+        has_schema_privilege('biblib_migrations', 'USAGE') as ledger, has_table_privilege('biblib.copies', 'SELECT') as copies,
+        has_function_privilege('biblib.library_job_claim(uuid, uuid, integer)', 'EXECUTE') as claim,
+        has_function_privilege('biblib.account_deletion_claim(uuid, integer)', 'EXECUTE') as deletion`
+    assert.deepEqual({ ...who }, { role: "biblib_app", auth: false, storage: false, ledger: false, copies: false, claim: true, deletion: false })
+    await denied(() => app`select count(*) from auth.users`)
+    await denied(() => app`select count(*) from biblib.books`)
+    for (const role of ["authenticated", "service_role", "postgres", "anon"]) await denied(() => app.begin((tx) => tx.unsafe(`set local role ${role}`)))
+    const own = (who) => app.begin(async (tx) => {
+      await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: ctx.accounts[who].id, role: "authenticated" })}, true)`
+      await tx`select set_config('role', 'biblib_user', true)`
+      const [row] = await tx`select current_user::text as role, biblib.request_uid()::text as uid, count(*)::int as books, count(*) filter (where user_id <> biblib.request_uid())::int as foreign from biblib.books`
+      return row
+    })
+    const [expected] = await ctx.sql`select count(*) filter (where user_id = ${ctx.accounts.a.id})::int as a from biblib.books`
+    assert.deepEqual({ ...(await own("a")) }, { role: "biblib_user", uid: ctx.accounts.a.id, books: expected.a, foreign: 0 })
+    assert.equal((await own("b")).foreign, 0)
+  } finally {
+    await app.end({ timeout: 5 })
+  }
 })

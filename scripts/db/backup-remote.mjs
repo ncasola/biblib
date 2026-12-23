@@ -9,6 +9,7 @@ import { resolveBackupsRoot } from "../lib/backup-files.mjs"
 import { BiblibError, EXIT } from "../lib/exit-codes.mjs"
 import { sanitize } from "../lib/process.mjs"
 import { REPO_ROOT } from "../lib/profiles.mjs"
+import { citesD12Roles, d12RolesSql } from "./d12-roles.mjs"
 import { LEDGER, loadJournal, MIGRATIONS_DIR } from "./journal-guard.mjs"
 import { gitCommit } from "./plan.mjs"
 import { withRemoteEnvFile } from "./remote-env.mjs"
@@ -124,6 +125,8 @@ export async function rehearseRestore({ root, dir, backupId, image, dump, ownerI
     if (!ready) fail(EXIT.SERVICE_UNAVAILABLE, "ensayo", "El Postgres desechable no respondió.")
     // Sustituto mínimo de Auth y Storage (el mismo de test:db) y los roles que cite el volcado.
     psql(readFileSync(path.join(REPO_ROOT, "tests/db/bootstrap.sql"), "utf8"))
+    // Los roles de D12 (0017), antes que el resto y como los crea la migración: el volcado no lleva sus atributos ni pertenencias.
+    if (citesD12Roles(dump)) psql(d12RolesSql())
     const roles = referencedRoles(dump)
     if (roles.length) psql(roles.map((role) => `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE "${role}" NOLOGIN; END IF; END $$;`).join("\n"))
     if (ownerIds.length) psql(`insert into auth.users (id) values ${ownerIds.map((u) => `('${u}')`).join(", ")};`)

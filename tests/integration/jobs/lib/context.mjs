@@ -6,6 +6,7 @@ import { REPO_ROOT } from "../../../../scripts/lib/profiles.mjs"
 import { loadCensus, resolveSeedTarget } from "../../../../scripts/db/seed-local.mjs"
 import { readFixtureStore } from "../../../../scripts/db/fixture-store.mjs"
 import { closeConnection, connect } from "../../../../scripts/db/target.mjs"
+import { appDatabaseUrl } from "../../../../scripts/db/environment.mjs"
 import { callAction, loadActions } from "../../lib/app.mjs"
 import { signInFixture } from "../../support/session.mjs"
 
@@ -60,7 +61,7 @@ export async function jobsContext() {
     title: (text) => `[${MARKER} ${run}] ${text}`,
     key: (label) => `dat03-${run}-${label}-${++sequence}`.slice(0, 120),
     /** Token de la entrada interna derivado igual que el servidor (lib/jobs/runner-auth.ts). */
-    runnerToken: () => createHmac("sha256", env.SUPABASE_DB_URL).update("biblib.jobs.runner.v1").digest("base64url"),
+    runnerToken: () => createHmac("sha256", appDatabaseUrl(env.SUPABASE_DB_URL)).update("biblib.jobs.runner.v1").digest("base64url"),
     async signIn(as) { return signInFixture(as, { profile }) },
     cookies(session) { return session.cookies().filter((cookie) => cookie.value !== "").map(({ name, value }) => ({ name, value })) },
     call(name, args, session) { return callAction(ctx.app, name, args, { cookies: ctx.cookies(session) }) },
@@ -167,7 +168,8 @@ export async function jobsContext() {
  */
 export function runWorker(ctx, task) {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, BIBLIB_JOBS_TEST_DB_URL: ctx.env.SUPABASE_DB_URL }
+    // El worker usa la conexión de la app (biblib_app, D12), no la administrativa.
+    const env = { ...process.env, BIBLIB_JOBS_TEST_DB_URL: appDatabaseUrl(ctx.env.SUPABASE_DB_URL) }
     const child = spawn(process.execPath, [WORKER, JSON.stringify({ scope: ctx.scope, ...task })], { cwd: REPO_ROOT, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
     let out = ""
     let err = ""

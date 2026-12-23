@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url"
 import postgres from "postgres"
 import { objectFacts } from "../../scripts/lib/backup-db.mjs"
 import { checkBackupFiles } from "../../scripts/lib/backup-files.mjs"
+import { citesD12Roles, d12RolesSql } from "../../scripts/db/d12-roles.mjs"
 import { loadJournal } from "../../scripts/db/journal-guard.mjs"
 import { canonical } from "../../scripts/db/plan.mjs"
 import { ledgerHash, RECEIPT_COVERAGE, RECEIPT_KIND, receiptHash } from "../../scripts/db/remote-preflight.mjs"
@@ -221,7 +222,10 @@ export async function rehearseRestore(backup, { root = repo } = {}) {
     copy.psql(PLATFORM_SQL)
     for (const role of ["auth-data", "domain-dump"]) {
       const file = backup.receipt.files.find((f) => f.role === role)
-      copy.psql(readFileSync(path.join(root, file.path), "utf8"))
+      const dump = readFileSync(path.join(root, file.path), "utf8")
+      // Como db:backup y db:restore:local: los roles de D12 (0017) antes del volcado que los cita.
+      if (role === "domain-dump" && citesD12Roles(dump)) copy.psql(d12RolesSql())
+      copy.psql(dump)
     }
     // Desde 0009 el bucket de portadas y sus políticas de storage.objects se reinstalan tras el volcado
     // de dominio, como hace db:restore:local (el volcado de biblib/biblib_migrations no los contiene).

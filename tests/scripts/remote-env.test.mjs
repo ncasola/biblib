@@ -43,6 +43,9 @@ test("desde Vercel: referencia derivada, pooler en modo sesión, verify-full y C
   writeFileSync(remoteCaFile("prod", dir), "-----BEGIN CERTIFICATE-----\n")
   assert.equal(remoteEnvFromVercel("prod", pulled, { root: dir }).values.SUPABASE_DB_SSLROOTCERT, "prod-ca.crt")
   assert.throws(() => remoteEnvFromVercel("prod", { ...pulled, SUPABASE_DB_URL: "" }, { root: dir }), (error) => error.code === EXIT.INVALID_ARGS && error.message.includes("SUPABASE_DB_URL"))
+  // D12 (0017): la URL de la app (biblib_app) no sirve para migrar; se pide la administrativa sin mostrar la credencial.
+  const app = { ...pulled, SUPABASE_DB_URL: pulled.SUPABASE_DB_URL.replace(/\/\/[^:]+:/, `//biblib_app.${ref}:`) }
+  assert.throws(() => remoteEnvFromVercel("prod", app, { root: dir }), (error) => error.code === EXIT.INVALID_ARGS && error.message.includes("biblib_app") && !error.message.includes("credencial-ficticia"))
 })
 
 test("el archivo generado pasa la identidad remota sin variables en la sesión", () => {

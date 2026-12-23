@@ -4,8 +4,8 @@ import { EXIT } from "../lib/exit-codes.mjs"
 // Manifest de objetos deliberados de BibLib. Se comprueba con metadatos de pg_catalog e
 // information_schema y con expresiones normalizadas, nunca comparando el pretty-print.
 // `since`/`until` indican la migración que introduce o retira cada objeto.
-const M0 = "0000_biblib_init", M1 = "0001_library_integrity", M2 = "0002_book_versions", M3 = "0003_library_revision", M4 = "0004_catalogue_coordination", M5 = "0005_library_jobs", M6 = "0006_library_snapshots", M7 = "0007_saved_views", M8 = "0008_restore_sessions", M9 = "0009_cover_assets", M10 = "0010_works_editions_copies", M11 = "0011_copies_cutover", M12 = "0012_model_account_deletion", M13 = "0013_account_deletion", M14 = "0014_product_batch_o13", M15 = "0015_reading_and_loans", M16 = "0016_jobs_scheduler"
-export const MANIFEST_MIGRATIONS = [M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15, M16]
+const M0 = "0000_biblib_init", M1 = "0001_library_integrity", M2 = "0002_book_versions", M3 = "0003_library_revision", M4 = "0004_catalogue_coordination", M5 = "0005_library_jobs", M6 = "0006_library_snapshots", M7 = "0007_saved_views", M8 = "0008_restore_sessions", M9 = "0009_cover_assets", M10 = "0010_works_editions_copies", M11 = "0011_copies_cutover", M12 = "0012_model_account_deletion", M13 = "0013_account_deletion", M14 = "0014_product_batch_o13", M15 = "0015_reading_and_loans", M16 = "0016_jobs_scheduler", M17 = "0017_d12_biblib_app"
+export const MANIFEST_MIGRATIONS = [M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15, M16, M17]
 
 const own = "user_id=auth.uid"
 const ownNotDefault = "user_id=auth.uidandnotis_default"
@@ -135,9 +135,43 @@ const readingTrigger = (table, name, fn, timing, events, level, tgtype) => ({ ta
 const readingFk = (table, name, columns, references) => ({ table, name, type: "f", columns: ["user_id", ...columns], references: `biblib.${references}`, refColumns: ["user_id", "id"], onDelete: "c", since: M15 })
 // Programador (0016): pg_cron lo ejecuta como postgres; sin EXECUTE para anon ni authenticated.
 const SCHEDULER = migrationBodies(M16)
+// D12 (0017): biblib_app conecta y cambia a biblib_user por persona. biblib_user = authenticated dentro de biblib, con
+// biblib.request_uid() en lugar de auth.uid() (no tiene USAGE en auth); biblib_app solo lleva lo del ejecutor.
+const D12 = migrationBodies(M17)
+const D12_ROLES = ["biblib_app", "biblib_user"]
+const D12_APP_FUNCTIONS = ["library_job_claim", "library_job_renew", "library_job_fence", "catalogue_reserve", "catalogue_release", "catalogue_begin", "catalogue_complete", "catalogue_private_get", "catalogue_private_put", "catalogue_invalidate", "cover_asset_purge_candidates", "cover_asset_purge_confirm"]
+const D12_APP_TABLES = { library_jobs: ["SELECT", "UPDATE"], library_job_items: ["INSERT", "SELECT", "UPDATE"] }
+const D12_UID_FUNCTIONS = ["reading_cycle_start", "reading_cycle_close", "loan_open", "loan_return"]
+const runningJobItem = "existsselect1frombiblib.library_jobsjwherej.id=library_job_items.job_idandj.user_id=library_job_items.user_idandj.state='running'"
+const d12RunnerPolicies = [
+  { table: "library_jobs", name: "library_jobs_runner_select", cmd: "SELECT", roles: ["biblib_app"], using: "true", check: null, since: M17 },
+  { table: "library_jobs", name: "library_jobs_runner_update", cmd: "UPDATE", roles: ["biblib_app"], using: "state='running'", check: "true", since: M17 },
+  { table: "library_job_items", name: "library_job_items_runner_select", cmd: "SELECT", roles: ["biblib_app"], using: "true", check: null, since: M17 },
+  { table: "library_job_items", name: "library_job_items_runner_insert", cmd: "INSERT", roles: ["biblib_app"], using: null, check: runningJobItem, since: M17 },
+  { table: "library_job_items", name: "library_job_items_runner_update", cmd: "UPDATE", roles: ["biblib_app"], using: runningJobItem, check: runningJobItem, since: M17 },
+]
+// Normalizado: `(select auth.uid())` se deparsea con el alias de la función (`as uid` → `as request_uid`).
+const toRequestUid = (expression) => expression == null ? expression : expression.replaceAll("auth.uidasuid", "biblib.request_uidasrequest_uid").replaceAll("auth.uid", "biblib.request_uid")
+// 0017 reescribe las de shelves (0000/0001, escritas a mano) con la forma de lib/db/schema.ts: misma condición dentro de
+// un `select` correlacionado.
+const shelfOwn = "selectbiblib.request_uid=shelves.user_id"
+const shelfOwnNotDefault = "selectbiblib.request_uid=shelves.user_idandnotis_default"
+const D12_SHELVES = { shelves_select_own: [shelfOwn, null], shelves_insert_own: [null, shelfOwn], shelves_update_own: [shelfOwnNotDefault, shelfOwnNotDefault], shelves_delete_own: [shelfOwnNotDefault, null] }
+/** Desde 0017 cada política de cliente vigente va también a biblib_user y lee la persona con biblib.request_uid(). */
+function withD12Policy(entry) {
+  if (entry.until) return entry
+  const current = { ...entry, ...[...(entry.variants ?? [])].pop() }
+  const [using, check] = D12_SHELVES[entry.name] ?? [toRequestUid(current.using), toRequestUid(current.check)]
+  return { ...entry, variants: [...(entry.variants ?? []), { since: M17, roles: [...current.roles, "biblib_user"], using, check }] }
+}
+/** Las cuatro funciones SECURITY INVOKER de 0015 pasan a biblib.request_uid() en 0017: misma firma y permisos. */
+function withD12Function(entry) {
+  if (!D12_UID_FUNCTIONS.includes(entry.name) || entry.until) return [entry]
+  return [{ ...entry, until: M17 }, { ...entry, body: D12[entry.name], since: M17 }]
+}
 const jobStateTokens = ["'queued'", "'running'", "'waiting_retry'", "'needs_review'", "'paused'", "'succeeded'", "'partially_succeeded'", "'failed'", "'cancelled'", "'expired'"]
 
-export const MANIFEST = Object.freeze({
+const BASE = {
   tables: [{ name: "shelves", since: M0 }, { name: "books", since: M0, until: M11 }, { name: "books_legacy", since: M11 }, { name: "library_state", since: M3 }, { name: "import_previews", since: M3 }, { name: "library_operations", since: M3 }, ...catalogueTables.map((name) => ({ name, since: M4 })), ...jobTables.map((name) => ({ name, since: M5 })), ...snapshotTables.map((name) => ({ name, since: M6 })), { name: "saved_book_views", since: M7 }, ...restoreTables.map((name) => ({ name, since: M8 })), { name: "cover_assets", since: M9 }, ...[...modelTables, "model_migration_report"].map((name) => ({ name, since: M10 })), { name: "account_deletions", since: M13 }, ...productTables.map((name) => ({ name, since: M14 })), ...readingTables.map((name) => ({ name, since: M15 }))],
   policies: [
     policy("shelves", "shelves_select_own", "SELECT", own, null),
@@ -767,6 +801,16 @@ export const MANIFEST = Object.freeze({
       mediaStoragePolicy("biblib_media_select_own", "SELECT", "select"), mediaStoragePolicy("biblib_media_insert_own", "INSERT", "insert"), mediaStoragePolicy("biblib_media_delete_own", "DELETE", "delete")],
   },
   prerequisites: ["auth.users", "auth.uid()", "role:authenticated", "role:anon"],
+}
+
+export const MANIFEST = Object.freeze({
+  ...BASE,
+  policies: [...BASE.policies.map(withD12Policy), ...d12RunnerPolicies],
+  functions: [
+    ...BASE.functions.flatMap(withD12Function),
+    { name: "request_uid", language: "sql", returns: "uuid", args: 0, searchPath: 'search_path=""', securityDefiner: false, body: D12.request_uid, execute: { authenticated: true, anon: false }, since: M17 },
+  ],
+  d12: { roles: D12_ROLES, appFunctions: D12_APP_FUNCTIONS, appTables: D12_APP_TABLES, since: M17 },
 })
 
 /** Normaliza expresiones para comparar semántica estable (sin espacios, paréntesis ni casts). */
@@ -820,6 +864,7 @@ export async function inspectObjects(sql) {
   ])
   const storage = await inspectStorage(sql)
   const views = await inspectViews(sql)
+  const d12 = await inspectD12(sql)
   return {
     roles: roles.map((r) => r.rolname), prerequisites: prerequisites[0],
     tables: [...tables], policies: [...policies], grants: [...grants], schemaUsage: [...schemaUsage],
@@ -830,7 +875,43 @@ export async function inspectObjects(sql) {
     columns: [...columns], functions: [...functions], triggers: [...triggers],
     ...(storage ? { storage } : {}),
     ...(views ? { views } : {}),
+    ...(d12 ? { d12 } : {}),
   }
+}
+
+/**
+ * Usuarios de BibLib (D12, 0017): atributos, pertenencias y todo privilegio explícito, en cualquier esquema. null si
+ * esta base no tiene 0017 o biblib_app no existe (heads anteriores). El login no forma parte de los hechos: es operación, no esquema.
+ * Tampoco las pertenencias de `postgres`: dependen de quién creó los roles (en Supabase, `postgres` sin superusuario
+ * recibe ADMIN automático; en una copia de ensayo, no) y `postgres` ya es dueño de todo y se salta la RLS.
+ */
+async function inspectD12(sql) {
+  // Los roles son del clúster: otra base del mismo clúster (un remoto simulado, una restauración de ensayo) puede
+  // tenerlos aunque esta siga en un head anterior. Lo que decide es que esta base tenga biblib.request_uid() (0017).
+  const found = await sql`select (to_regprocedure('biblib.request_uid()') is not null
+      and exists (select 1 from pg_roles where rolname = 'biblib_app')) as present`
+  // Un inspector simulado de heads anteriores no responde a esta consulta.
+  if (!Array.isArray(found) || !found[0]?.present) return null
+  const [roles, memberships, tableGrants, functions, schemaUsage, outsideFunctions] = await Promise.all([
+    sql`select rolname as name, rolsuper as super, rolbypassrls as bypassrls, rolinherit as inherit, rolcreaterole as createrole, rolcreatedb as createdb, rolreplication as replication
+      from pg_roles where rolname in ('biblib_app', 'biblib_user') order by 1`,
+    sql`select g.rolname as role, u.rolname as member, m.admin_option as admin,
+        coalesce((to_jsonb(m) ->> 'inherit_option')::boolean, u.rolinherit) as inherit
+      from pg_auth_members m join pg_roles g on g.oid = m.roleid join pg_roles u on u.oid = m.member
+      where (g.rolname in ('biblib_app', 'biblib_user') or u.rolname in ('biblib_app', 'biblib_user')) and u.rolname <> 'postgres' order by 1, 2`,
+    sql`select grantee, table_schema as schema, table_name as table, privilege_type as privilege from information_schema.role_table_grants
+      where grantee in ('biblib_app', 'biblib_user') order by 1, 2, 3, 4`,
+    sql`select p.proname as name, has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated,
+        has_function_privilege('biblib_user', p.oid, 'EXECUTE') as user, has_function_privilege('biblib_app', p.oid, 'EXECUTE') as app,
+        coalesce(p.proacl is null or exists (select 1 from aclexplode(p.proacl) a where a.grantee = 0 and a.privilege_type = 'EXECUTE'), false) as public
+      from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'biblib' order by 1`,
+    sql`select r.rolname as grantee, n.nspname as schema from pg_namespace n cross join lateral aclexplode(n.nspacl) a join pg_roles r on r.oid = a.grantee
+      where r.rolname in ('biblib_app', 'biblib_user') and a.privilege_type in ('USAGE', 'CREATE') order by 1, 2`,
+    sql`select r.rolname as grantee, n.nspname as schema, p.proname as name from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        cross join lateral aclexplode(p.proacl) a join pg_roles r on r.oid = a.grantee
+      where r.rolname in ('biblib_app', 'biblib_user') and n.nspname <> 'biblib' order by 1, 2, 3`,
+  ])
+  return { roles: [...roles], memberships: [...memberships], tableGrants: [...tableGrants], functions: [...functions], schemaUsage: [...schemaUsage], outsideFunctions: [...outsideFunctions] }
 }
 
 /** Vistas del esquema biblib con sus opciones; null si no hay ninguna (heads anteriores a 0011). */
@@ -977,7 +1058,41 @@ export function verifyManifest(facts, appliedTags) {
   for (const extra of storage.policies.filter((p) => !storagePolicies.some((e) => e.name === p.name))) {
     result(`storage.policy.${extra.name}`, false, "", `Política no declarada ${extra.name} en storage.objects: podría ampliar el acceso a las portadas.`)
   }
+  if (active(MANIFEST.d12)) verifyD12(facts, result)
   return checks
+}
+
+/** D12 (0017): los dos usuarios de BibLib, sin atributos de más, sin pertenencias ajenas y con lo justo. */
+function verifyD12(facts, result) {
+  const d12 = facts.d12
+  for (const name of MANIFEST.d12.roles) {
+    const role = d12?.roles.find((r) => r.name === name)
+    const clean = role && !role.super && !role.bypassrls && !role.inherit && !role.createrole && !role.createdb && !role.replication
+    result(`d12.role.${name}`, clean, `${name} existe sin superusuario, BYPASSRLS, INHERIT, CREATEROLE, CREATEDB ni REPLICATION.`, role ? `${name} tiene atributos de más (D12).` : d12 ? `Falta el rol ${name}.` : `Faltan biblib_app o biblib.request_uid() (0017).`)
+  }
+  if (!d12) return
+  const memberOf = (member) => d12.memberships.filter((m) => m.member === member)
+  result("d12.membership.biblib_user", memberOf("biblib_user").length === 0, "biblib_user no pertenece a ningún rol.", "biblib_user pertenece a otro rol (D12).")
+  const app = memberOf("biblib_app")
+  result("d12.membership.biblib_app", app.length === 1 && app[0].role === "biblib_user" && !app[0].admin && !app[0].inherit, "biblib_app solo puede cambiar a biblib_user, sin heredarlo ni administrarlo.", "biblib_app pertenece a otro rol, hereda o administra biblib_user (D12).")
+  const members = d12.memberships.filter((m) => m.role === "biblib_user" && m.member !== "biblib_app")
+  result("d12.membership.members", members.length === 0, "Solo biblib_app (y el operador postgres) pueden cambiar a biblib_user.", `Otros roles pueden actuar como biblib_user: ${members.map((m) => m.member).join(", ")}.`)
+  const ofRole = (grantee) => d12.tableGrants.filter((g) => g.grantee === grantee && g.schema === "biblib")
+  const outside = d12.tableGrants.filter((g) => g.schema !== "biblib")
+  result("d12.outside.tables", outside.length === 0, "Ningún privilegio de tabla fuera de biblib.", `Privilegios fuera de biblib: ${outside.map((g) => `${g.grantee} ${g.privilege} ${g.schema}.${g.table}`).join(", ")}.`)
+  const usage = d12.schemaUsage.filter((u) => u.schema !== "biblib")
+  result("d12.outside.schemas", usage.length === 0 && D12_ROLES.every((r) => d12.schemaUsage.some((u) => u.grantee === r && u.schema === "biblib")), "USAGE explícito solo en biblib, para los dos.", `USAGE o CREATE en otros esquemas o sin USAGE en biblib: ${usage.map((u) => `${u.grantee} ${u.schema}`).join(", ") || "falta biblib"}.`)
+  result("d12.outside.functions", d12.outsideFunctions.length === 0, "Ningún EXECUTE explícito fuera de biblib.", `EXECUTE fuera de biblib: ${d12.outsideFunctions.map((f) => `${f.grantee} ${f.schema}.${f.name}`).join(", ")}.`)
+  const key = (g) => `${g.table}:${g.privilege}`
+  const authenticated = facts.grants.filter((g) => g.grantee === "authenticated").map(key).sort()
+  const user = ofRole("biblib_user").map(key).sort()
+  result("d12.parity.tables", JSON.stringify(user) === JSON.stringify(authenticated), "biblib_user tiene en las tablas y vistas de biblib lo mismo que authenticated.", "biblib_user y authenticated tienen privilegios de tabla distintos en biblib.")
+  const unequal = d12.functions.filter((f) => f.user !== f.authenticated).map((f) => f.name)
+  result("d12.parity.functions", unequal.length === 0, "biblib_user ejecuta las mismas funciones de biblib que authenticated.", `EXECUTE distinto entre biblib_user y authenticated: ${unequal.join(", ")}.`)
+  const appTables = Object.entries(MANIFEST.d12.appTables).flatMap(([table, privileges]) => privileges.map((privilege) => `${table}:${privilege}`)).sort()
+  result("d12.app.tables", JSON.stringify(ofRole("biblib_app").map(key).sort()) === JSON.stringify(appTables), "biblib_app solo lee y actualiza los trabajos y crea sus elementos.", "biblib_app tiene privilegios de tabla distintos de los del ejecutor.")
+  const wrong = d12.functions.filter((f) => f.app !== (f.public || MANIFEST.d12.appFunctions.includes(f.name))).map((f) => f.name)
+  result("d12.app.functions", wrong.length === 0, "biblib_app ejecuta solo las funciones de servidor del ejecutor, del catálogo y de la purga.", `EXECUTE de biblib_app distinto del declarado: ${wrong.join(", ")}.`)
 }
 
 /** Lista pública y estable de objetos esperados tras aplicar todas las migraciones. */

@@ -30,7 +30,8 @@ const facts0012 = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrat
 const facts0013 = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrations/objects-0013.json"), "utf8"))
 const facts0014 = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrations/objects-0014.json"), "utf8"))
 const facts0015 = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrations/objects-0015.json"), "utf8"))
-const facts = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrations/objects-0016.json"), "utf8"))
+const facts0016 = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrations/objects-0016.json"), "utf8"))
+const facts = JSON.parse(readFileSync(path.join(repo, "tests/fixtures/migrations/objects-0017.json"), "utf8"))
 const HEAD_0010 = MANIFEST_MIGRATIONS.slice(0, 11)
 const named = (list, name) => list.find((item) => item.name === name)
 const temporary = []
@@ -116,7 +117,7 @@ describe("ledger", () => {
     assert.deepEqual(compareLedger(entries, rowsFor(entries)).pending, [])
     const partial = compareLedger(entries, rowsFor(entries, 1))
     assert.equal(partial.appliedHead.tag, "0000_biblib_init")
-    assert.deepEqual(partial.pending, ["0001_library_integrity", "0002_book_versions", "0003_library_revision", "0004_catalogue_coordination", "0005_library_jobs", "0006_library_snapshots", "0007_saved_views", "0008_restore_sessions", "0009_cover_assets", "0010_works_editions_copies", "0011_copies_cutover", "0012_model_account_deletion", "0013_account_deletion", "0014_product_batch_o13", "0015_reading_and_loans", "0016_jobs_scheduler"])
+    assert.deepEqual(partial.pending, ["0001_library_integrity", "0002_book_versions", "0003_library_revision", "0004_catalogue_coordination", "0005_library_jobs", "0006_library_snapshots", "0007_saved_views", "0008_restore_sessions", "0009_cover_assets", "0010_works_editions_copies", "0011_copies_cutover", "0012_model_account_deletion", "0013_account_deletion", "0014_product_batch_o13", "0015_reading_and_loans", "0016_jobs_scheduler", "0017_d12_biblib_app"])
     assert.equal(compareLedger(entries, []).pending.length, entries.length)
   })
 
@@ -244,10 +245,10 @@ describe("manifest de objetos", () => {
   test("drift de la coordinación del catálogo (0004): acceso de cliente, seguridad y fencing", () => {
     for (const table of ["catalogue_cache", "catalogue_inflight", "catalogue_quota_buckets", "catalogue_quota_reservations"]) {
       const exposed = clone(facts); exposed.grants.push({ grantee: "authenticated", table, privilege: "SELECT" })
-      assert.deepEqual(failing(verifyManifest(exposed, MANIFEST_MIGRATIONS)), [`grant.authenticated.${table}`])
+      assert.deepEqual(failing(verifyManifest(exposed, MANIFEST_MIGRATIONS)), [`grant.authenticated.${table}`, "d12.parity.tables"])
     }
     const writable = clone(facts); writable.grants.push({ grantee: "authenticated", table: "catalogue_private_cache", privilege: "INSERT" })
-    assert.deepEqual(failing(verifyManifest(writable, MANIFEST_MIGRATIONS)), ["grant.authenticated.catalogue_private_cache"])
+    assert.deepEqual(failing(verifyManifest(writable, MANIFEST_MIGRATIONS)), ["grant.authenticated.catalogue_private_cache", "d12.parity.tables"])
     const callable = clone(facts); named(callable.functions, "catalogue_begin").execute_authenticated = true
     assert.deepEqual(failing(verifyManifest(callable, MANIFEST_MIGRATIONS)), ["function.catalogue_begin"])
     const anon = clone(facts); named(anon.functions, "catalogue_reserve").execute_anon = true
@@ -272,7 +273,7 @@ describe("manifest de objetos", () => {
   test("drift de los trabajos (0005): escritura de cliente, ejecutor, fencing y lease", () => {
     for (const table of ["library_jobs", "library_job_items", "account_lifecycle"]) {
       const writable = clone(facts); writable.grants.push({ grantee: "authenticated", table, privilege: "UPDATE" })
-      assert.deepEqual(failing(verifyManifest(writable, MANIFEST_MIGRATIONS)), [`grant.authenticated.${table}`])
+      assert.deepEqual(failing(verifyManifest(writable, MANIFEST_MIGRATIONS)), [`grant.authenticated.${table}`, "d12.parity.tables"])
     }
     for (const name of ["library_job_claim", "library_job_renew", "library_job_fence", "account_set_state", "account_is_active"]) {
       const callable = clone(facts); named(callable.functions, name).execute_authenticated = true
@@ -329,7 +330,7 @@ describe("manifest de objetos", () => {
     // Trozos y filas validadas no se modifican nunca; anon no tiene ningún privilegio.
     for (const table of ["import_session_chunks", "import_session_rows"]) {
       const mutable = clone(facts); mutable.grants.push({ grantee: "authenticated", table, privilege: "UPDATE" })
-      assert.deepEqual(failing(verifyManifest(mutable, MANIFEST_MIGRATIONS)), [`grant.authenticated.${table}`])
+      assert.deepEqual(failing(verifyManifest(mutable, MANIFEST_MIGRATIONS)), [`grant.authenticated.${table}`, "d12.parity.tables"])
     }
     for (const table of ["import_sessions", "import_session_parts", "import_session_chunks", "import_session_rows"]) {
       const readable = clone(facts); readable.grants.push({ grantee: "anon", table, privilege: "SELECT" })
@@ -496,10 +497,56 @@ describe("manifest de objetos", () => {
     assert.deepEqual(failing(verifyManifest(steps, MANIFEST_MIGRATIONS)), ["function.account_deletion_step_tables"])
   })
 
+  test("0017 (D12): biblib_app y biblib_user, sin atributos ni pertenencias de más, con lo de authenticated y nada fuera de biblib", () => {
+    // Los metadatos reales de 0016 cumplen su head; con 0017 faltan los roles, request_uid y las políticas del ejecutor.
+    assert.deepEqual(failing(verifyManifest(facts0016, MANIFEST_MIGRATIONS.slice(0, 17))), [])
+    const behind = failing(verifyManifest(facts0016, MANIFEST_MIGRATIONS))
+    for (const id of ["d12.role.biblib_app", "d12.role.biblib_user", "function.request_uid", "function.loan_open", "policy.copies_select_own", "policy.library_jobs_runner_update"]) assert.ok(behind.includes(id), id)
+    assert.deepEqual(failing(verifyManifest(facts, MANIFEST_MIGRATIONS)), [])
+    // Saltarse la RLS, heredar o ser superusuario anula el aislamiento.
+    for (const attribute of ["bypassrls", "inherit", "super", "createrole"]) {
+      const loose = clone(facts); loose.d12.roles.find((r) => r.name === "biblib_app")[attribute] = true
+      assert.deepEqual(failing(verifyManifest(loose, MANIFEST_MIGRATIONS)), ["d12.role.biblib_app"])
+    }
+    // Pertenecer a authenticated (o a cualquier otro rol) abriría las tablas de las demás webs del proyecto compartido.
+    const shared = clone(facts); shared.d12.memberships.push({ role: "authenticated", member: "biblib_app", admin: false, inherit: false })
+    assert.deepEqual(failing(verifyManifest(shared, MANIFEST_MIGRATIONS)), ["d12.membership.biblib_app"])
+    const inherits = clone(facts); inherits.d12.memberships.find((m) => m.role === "biblib_user" && m.member === "biblib_app").inherit = true
+    assert.deepEqual(failing(verifyManifest(inherits, MANIFEST_MIGRATIONS)), ["d12.membership.biblib_app"])
+    const nested = clone(facts); nested.d12.memberships.push({ role: "authenticated", member: "biblib_user", admin: false, inherit: false })
+    assert.deepEqual(failing(verifyManifest(nested, MANIFEST_MIGRATIONS)), ["d12.membership.biblib_user"])
+    const impersonator = clone(facts); impersonator.d12.memberships.push({ role: "biblib_user", member: "service_role", admin: false, inherit: true })
+    assert.deepEqual(failing(verifyManifest(impersonator, MANIFEST_MIGRATIONS)), ["d12.membership.members"])
+    // Nada fuera de biblib: ni tablas, ni USAGE en otros esquemas (auth incluido), ni funciones.
+    const outside = clone(facts); outside.d12.tableGrants.push({ grantee: "biblib_app", schema: "avivacan", table: "socios", privilege: "SELECT" })
+    assert.deepEqual(failing(verifyManifest(outside, MANIFEST_MIGRATIONS)), ["d12.outside.tables"])
+    const auth = clone(facts); auth.d12.schemaUsage.push({ grantee: "biblib_user", schema: "auth" })
+    assert.deepEqual(failing(verifyManifest(auth, MANIFEST_MIGRATIONS)), ["d12.outside.schemas"])
+    const vault = clone(facts); vault.d12.outsideFunctions.push({ grantee: "biblib_app", schema: "vault", name: "create_secret" })
+    assert.deepEqual(failing(verifyManifest(vault, MANIFEST_MIGRATIONS)), ["d12.outside.functions"])
+    // biblib_user = authenticated: un privilegio de más o de menos rompe la paridad.
+    const extra = clone(facts); extra.d12.tableGrants.push({ grantee: "biblib_user", schema: "biblib", table: "account_deletions", privilege: "SELECT" })
+    assert.deepEqual(failing(verifyManifest(extra, MANIFEST_MIGRATIONS)), ["d12.parity.tables"])
+    const callable = clone(facts); named(callable.d12.functions, "account_deletion_claim").user = true
+    assert.deepEqual(failing(verifyManifest(callable, MANIFEST_MIGRATIONS)), ["d12.parity.functions"])
+    // biblib_app sin persona: solo los trabajos y las funciones de servidor declaradas.
+    const reader = clone(facts); reader.d12.tableGrants.push({ grantee: "biblib_app", schema: "biblib", table: "copies", privilege: "SELECT" })
+    assert.deepEqual(failing(verifyManifest(reader, MANIFEST_MIGRATIONS)), ["d12.app.tables"])
+    const purger = clone(facts); named(purger.d12.functions, "account_deletion_purge").app = true
+    assert.deepEqual(failing(verifyManifest(purger, MANIFEST_MIGRATIONS)), ["d12.app.functions"])
+    // Las políticas de cliente van a los dos roles y leen la persona con request_uid; la del ejecutor solo cierra trabajos en curso.
+    const single = clone(facts); named(single.policies, "copies_select_own").roles = ["authenticated"]
+    assert.deepEqual(failing(verifyManifest(single, MANIFEST_MIGRATIONS)), ["policy.copies_select_own"])
+    const anyJob = clone(facts); named(anyJob.policies, "library_jobs_runner_update").using = "true"
+    assert.deepEqual(failing(verifyManifest(anyJob, MANIFEST_MIGRATIONS)), ["policy.library_jobs_runner_update"])
+    const definer = clone(facts); named(definer.functions, "request_uid").security_definer = true
+    assert.deepEqual(failing(verifyManifest(definer, MANIFEST_MIGRATIONS)), ["function.request_uid"])
+  })
+
   test("0016: el programador de trabajos solo lo ejecuta el servidor, con search_path fijo y la URL del ejecutor con TLS", () => {
     // Los metadatos reales de 0015 cumplen su head; con 0016 falta la función del programador.
     assert.deepEqual(failing(verifyManifest(facts0015, MANIFEST_MIGRATIONS.slice(0, 16))), [])
-    assert.deepEqual(failing(verifyManifest(facts0015, MANIFEST_MIGRATIONS)), ["function.library_job_dispatch"])
+    assert.deepEqual(failing(verifyManifest(facts0015, MANIFEST_MIGRATIONS.slice(0, 17))), ["function.library_job_dispatch"])
     // Lee el token de Vault como definer: anon o authenticated podrían dispararlo, o con otro search_path suplantar net/vault.
     const callable = clone(facts); named(callable.functions, "library_job_dispatch").execute_authenticated = true
     assert.deepEqual(failing(verifyManifest(callable, MANIFEST_MIGRATIONS)), ["function.library_job_dispatch"])
@@ -527,9 +574,9 @@ describe("manifest de objetos", () => {
     assert.deepEqual(failing(verifyManifest(open, MANIFEST_MIGRATIONS)), ["policy.copy_annotations_select_own"])
     // Las decisiones son de solo inserción y los assets de imagen solo se leen.
     const editable = clone(facts); editable.grants.push({ grantee: "authenticated", table: "review_decisions", privilege: "UPDATE" })
-    assert.deepEqual(failing(verifyManifest(editable, MANIFEST_MIGRATIONS)), ["grant.authenticated.review_decisions"])
+    assert.deepEqual(failing(verifyManifest(editable, MANIFEST_MIGRATIONS)), ["grant.authenticated.review_decisions", "d12.parity.tables"])
     const writable = clone(facts); writable.grants.push({ grantee: "authenticated", table: "media_assets", privilege: "INSERT" })
-    assert.deepEqual(failing(verifyManifest(writable, MANIFEST_MIGRATIONS)), ["grant.authenticated.media_assets"])
+    assert.deepEqual(failing(verifyManifest(writable, MANIFEST_MIGRATIONS)), ["grant.authenticated.media_assets", "d12.parity.tables"])
     // FK sin dueño o con cascada donde debe impedir el borrado (ubicación ocupada), purga sin restricciones y bucket público son drift.
     const cascade = clone(facts); named(cascade.constraints, "copy_locations_owner_location_fk").on_delete = "c"
     assert.deepEqual(failing(verifyManifest(cascade, MANIFEST_MIGRATIONS)), ["constraint.copy_locations_owner_location_fk"])
@@ -560,7 +607,7 @@ describe("manifest de objetos", () => {
     assert.deepEqual(failing(verifyManifest(bypass, MANIFEST_MIGRATIONS)), ["policy.editions_update_active"])
     // La marca y el estado no se leen ni escriben desde el cliente; las funciones administrativas no son una vía del navegador.
     const readable = clone(facts); readable.grants.push({ grantee: "authenticated", table: "account_deletions", privilege: "SELECT" })
-    assert.deepEqual(failing(verifyManifest(readable, MANIFEST_MIGRATIONS)), ["grant.authenticated.account_deletions"])
+    assert.deepEqual(failing(verifyManifest(readable, MANIFEST_MIGRATIONS)), ["grant.authenticated.account_deletions", "d12.parity.tables"])
     for (const name of ["account_deletion_claim", "account_deletion_purge", "account_deletion_advance", "account_deletion_complete", "account_deletion_retry", "account_deletion_suppress", "account_residue", "account_set_state"]) {
       const callable = clone(facts); named(callable.functions, name).execute_authenticated = true
       assert.deepEqual(failing(verifyManifest(callable, MANIFEST_MIGRATIONS)), [`function.${name}`], `${name} no puede ser ejecutable por authenticated`)
@@ -580,7 +627,7 @@ describe("manifest de objetos", () => {
     const anonView = clone(facts); anonView.grants.push({ grantee: "anon", table: "books", privilege: "SELECT" })
     assert.deepEqual(failing(verifyManifest(anonView, MANIFEST_MIGRATIONS)), ["grant.anon.view.books"])
     const legacyRead = clone(facts); legacyRead.grants.push({ grantee: "authenticated", table: "books_legacy", privilege: "SELECT" })
-    assert.deepEqual(failing(verifyManifest(legacyRead, MANIFEST_MIGRATIONS)), ["grant.authenticated.books_legacy"])
+    assert.deepEqual(failing(verifyManifest(legacyRead, MANIFEST_MIGRATIONS)), ["grant.authenticated.books_legacy", "d12.parity.tables"])
     const legacyPolicy = clone(facts); legacyPolicy.policies.push({ ...named(legacyPolicy.policies, "copies_select_own"), name: "books_select_own", table: "books_legacy" })
     assert.deepEqual(failing(verifyManifest(legacyPolicy, MANIFEST_MIGRATIONS)), ["policy.books_select_own"])
     const open = clone(facts); named(open.policies, "editions_select_own").using = "true"
@@ -612,7 +659,7 @@ describe("manifest de objetos", () => {
   test("la comparación es semántica, no de pretty-print", () => {
     const reformatted = clone(facts)
     const policy = reformatted.policies.find((p) => p.name === "shelves_update_own")
-    policy.using = "(user_id = auth.uid())\n  AND (NOT is_default)"
+    policy.using = "( SELECT (biblib.request_uid() = shelves.user_id)\n  AND (NOT is_default))"
     named(reformatted.functions, "rotate_book_version").body = "begin\n\tNEW.version :=   gen_random_uuid(); -- rota\n\treturn NEW;\nend;"
     assert.deepEqual(failing(verifyManifest(reformatted, MANIFEST_MIGRATIONS)), [])
     assert.equal(normalizeExpression("((status = ANY (ARRAY['read'::text])))"), "status=anyarray['read']")

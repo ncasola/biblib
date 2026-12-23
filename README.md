@@ -19,7 +19,7 @@ Configura estas variables en `.env.local`, sin subir el archivo al repositorio:
 | --- | --- |
 | `NEXT_PUBLIC_SUPABASE_URL` | URL del proyecto Supabase para autenticación en servidor y navegador. |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Clave pública de Supabase. Nunca introducir aquí una clave `service_role`. |
-| `SUPABASE_DB_URL` | Conexión privada Postgres utilizada por la aplicación y las migraciones. Solo servidor. |
+| `SUPABASE_DB_URL` | Conexión privada Postgres de la aplicación. Solo servidor. En producción es el usuario propio `biblib_app` por el pooler; las migraciones usan aparte la conexión administrativa ([usuario de base](docs/operacion/usuario-de-base.md)). |
 | `OPEN_LIBRARY_CONTACT` | Opcional: contacto real de quien mantiene el despliegue, incluido en el `User-Agent` de las consultas bibliográficas. |
 | `NEXT_PUBLIC_ENABLE_ANALYTICS` | Opcional: `true` antes del build para habilitar Analytics; desactivado por defecto. |
 

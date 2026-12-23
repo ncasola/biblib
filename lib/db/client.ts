@@ -3,6 +3,7 @@ import postgres from "postgres"
 import { drizzle } from "drizzle-orm/postgres-js"
 import { sql } from "drizzle-orm"
 import * as schema from "@/lib/db/schema"
+import { SESSION_ROLE } from "@/lib/db/session-role"
 
 function createDb() {
   const dbUrl = process.env.SUPABASE_DB_URL
@@ -43,8 +44,9 @@ export async function withRlsContext<T>(
 
   const startedAt = Date.now()
   try { return await db.transaction(async (tx) => {
-    // Claims y rol en una sola ida y vuelta; `set_config('role', …, true)` equivale a `set local role`.
-    await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true), set_config('request.jwt.claim.sub', ${userId}, true), set_config('role', 'authenticated', true)`)
+    // Claims y rol en una sola ida y vuelta; `set_config('role', …, true)` equivale a `set local role`. La app conecta como
+    // `biblib_app` y actúa por la persona como `biblib_user` (D12, 0017): la RLS de `authenticated` solo dentro de `biblib`.
+    await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true), set_config('request.jwt.claim.sub', ${userId}, true), set_config('role', ${SESSION_ROLE}, true)`)
     return callback(tx)
   }) } catch (error) {
     console.error(JSON.stringify({ event: "database.operation_failed", durationMs: Date.now() - startedAt }))

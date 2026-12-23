@@ -131,6 +131,10 @@ test("preprod/prod exigen identidad inyectada y no recurren a .env.local", () =>
     const pooled = { ...env, BIBLIB_EXPECT_PROJECT_REF: "proyecto-prueba", SUPABASE_DB_URL: `postgresql://postgres.proyecto-prueba:${secret}@aws-0-region.pooler.supabase.com:6543/postgres` }
     assert.equal(loadTarget(target, { cwd, env: pooled }).target, target)
     rejectsCode(() => loadTarget(target, { cwd, env: { ...pooled, SUPABASE_DB_URL: pooled.SUPABASE_DB_URL.replace("postgres.proyecto-prueba:", "postgres.otro:") } }))
+    // D12 (0017): la URL de la app en Vercel es biblib_app.<ref> en el pooler; otro rol o la referencia de otro proyecto, no.
+    assert.equal(loadTarget(target, { cwd, env: { ...pooled, SUPABASE_DB_URL: pooled.SUPABASE_DB_URL.replace("postgres.proyecto-prueba:", "biblib_app.proyecto-prueba:") } }).target, target)
+    rejectsCode(() => loadTarget(target, { cwd, env: { ...pooled, SUPABASE_DB_URL: pooled.SUPABASE_DB_URL.replace("postgres.proyecto-prueba:", "biblib_app.otro:") } }))
+    rejectsCode(() => loadTarget(target, { cwd, env: { ...pooled, SUPABASE_DB_URL: pooled.SUPABASE_DB_URL.replace("postgres.proyecto-prueba:", "arbol_app.proyecto-prueba:") } }))
   }
 })
 

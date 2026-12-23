@@ -5,6 +5,7 @@ import * as schema from "../db/schema"
 import { books, editions, libraryJobItems, libraryJobs } from "../db/schema"
 import { editionCatalogue, editionOfCopy } from "../db/model"
 import type { DatabaseTransaction } from "../db/client"
+import { SESSION_ROLE } from "../db/session-role"
 import { databaseErrorCode } from "../domain-errors"
 import { DEFAULT_BOOK_COVER } from "../book-covers"
 import { catalogueWithField } from "../catalogue-provenance"
@@ -18,8 +19,15 @@ import type { Book, CatalogueMetadata } from "../types"
 // Acceso a Postgres del ejecutor de trabajos (U-DAT-03). Reclamar, renovar y cercar el lease usan
 // las funciones de 0005, que solo ejecuta la conexión del servidor. Cada transacción de escritura
 // empieza por `library_job_fence`: bloquea la fila del trabajo y comprueba token, fencing y cuenta
-// activa; las escrituras de dominio se hacen después con el rol `authenticated` y los claims del
-// dueño de la fila reclamada, nunca de una entrada de cliente.
+// activa; las escrituras de dominio se hacen después con el rol de sesión `biblib_user` y los claims
+// del dueño de la fila reclamada, nunca de una entrada de cliente. Sin cambiar de rol, la conexión
+// (`biblib_app`, D12) solo ve los trabajos y sus elementos: los libros se leen siempre como el dueño.
+
+/** Claims del dueño y rol de sesión para el resto de la transacción (como lib/db/client.ts). */
+async function actAsOwner(tx: DatabaseTransaction, owner: string): Promise<void> {
+  const claims = JSON.stringify({ sub: owner, role: "authenticated" })
+  await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true), set_config('request.jwt.claim.sub', ${owner}, true), set_config('role', ${SESSION_ROLE}, true)`)
+}
 
 export function createJobDatabase(client: postgres.Sql) {
   return drizzle(client, { schema })
@@ -163,12 +171,12 @@ export function createJobRepository(db: JobDatabase) {
       return await db.transaction(async (tx) => {
         const rows = await tx.execute<{ owner: string }>(sql`select biblib.library_job_fence(${job.id}::uuid, ${job.leaseToken}::uuid, ${job.fencing}::bigint) as owner`)
         const owner = rows[0].owner
+        let actedAsOwner = false
         const context: FencedContext = {
           tx, owner,
           async asOwner(ownerWork) {
-            const claims = JSON.stringify({ sub: owner, role: "authenticated" })
-            await tx.execute(sql`select set_config('request.jwt.claims', ${claims}, true), set_config('request.jwt.claim.sub', ${owner}, true)`)
-            await tx.execute(sql`set local role authenticated`)
+            actedAsOwner = true
+            await actAsOwner(tx, owner)
             const value = await ownerWork(tx)
             // Las anotaciones del trabajo vuelven a la conexión del servidor; un error aborta la transacción entera.
             await tx.execute(sql`reset role`)
@@ -176,9 +184,12 @@ export function createJobRepository(db: JobDatabase) {
           },
           async seedCoverItems(bookIds) {
             const only = bookIds ? sql`and b.id in (select value::uuid from jsonb_array_elements_text(${JSON.stringify(bookIds)}::jsonb))` : sql``
+            // Los libros sin portada se leen como el dueño; los elementos los crea la conexión del ejecutor.
+            const [found] = await context.asOwner((ownerTx) => ownerTx.execute<{ items: string }>(sql`select coalesce(jsonb_agg(jsonb_build_object('item_key', b.id::text, 'target_version', b.version)), '[]'::jsonb)::text as items
+              from biblib.books as b where b.user_id = ${owner}::uuid and ${missingCover("b")} ${only}`))
             const inserted = await tx.execute(sql`insert into biblib.library_job_items (job_id, user_id, item_key, phase, target_version)
-              select ${job.id}::uuid, b.user_id, b.id::text, 'covers', b.version from biblib.books as b
-              where b.user_id = ${owner}::uuid and ${missingCover("b")} ${only}
+              select ${job.id}::uuid, ${owner}::uuid, i.item_key, 'covers', i.target_version
+              from jsonb_to_recordset(${found?.items ?? "[]"}::jsonb) as i(item_key text, target_version uuid)
               on conflict (job_id, item_key, phase) do nothing`)
             return inserted.count ?? 0
           },
@@ -220,7 +231,13 @@ export function createJobRepository(db: JobDatabase) {
               where j.id = ${job.id}::uuid`)
           },
         }
-        return work(context)
+        const value = await work(context)
+        // Los disparadores diferidos de lo escrito como el dueño (editions_require_copy, 0010, SECURITY INVOKER) se
+        // ejecutan en el COMMIT con el rol de ese momento. biblib_app no lee editions ni copies (D12): el COMMIT vuelve a
+        // ser del dueño, como en lib/db/client.ts. Concederle lectura no serviría: sin políticas vería cero filas y la
+        // comprobación pasaría sin comprobar nada.
+        if (actedAsOwner) await actAsOwner(tx, owner)
+        return value
       })
     } catch (error) {
       const code = databaseErrorCode(error)
@@ -245,8 +262,11 @@ export function createJobRepository(db: JobDatabase) {
   async function coverSnapshots(owner: string, ids: string[]): Promise<Map<string, CoverSnapshot>> {
     const valid = ids.filter((id) => /^[0-9a-f-]{36}$/i.test(id))
     if (!valid.length) return new Map()
-    const rows = await db.select({ id: books.id, isbn: books.isbn13, version: books.version, small: books.coverSmall, medium: books.coverMedium, large: books.coverLarge })
-      .from(books).where(and(eq(books.userId, owner), inArray(books.id, valid)))
+    const rows = await db.transaction(async (tx) => {
+      await actAsOwner(tx, owner)
+      return tx.select({ id: books.id, isbn: books.isbn13, version: books.version, small: books.coverSmall, medium: books.coverMedium, large: books.coverLarge })
+        .from(books).where(and(eq(books.userId, owner), inArray(books.id, valid)))
+    })
     return new Map(rows.map((row) => [row.id, { id: row.id, isbn: row.isbn, version: row.version, cover: { small: row.small, medium: row.medium, large: row.large } }]))
   }
 

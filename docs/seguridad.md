@@ -93,7 +93,7 @@ Todas son propiedad de `postgres`, fijan `search_path=pg_catalog` y no conceden 
 
 `biblib.rotate_book_version()` (0002) no es definer; es la función del trigger de versión y no se puede invocar fuera de un trigger.
 
-**Cómo accede la app:** el servidor de Next abre Postgres con `SUPABASE_DB_URL` y ejecuta cada acción en una transacción con el rol `authenticated` local a la transacción (`set_config('role', 'authenticated', true)`, equivalente a `set local role`) y los claims del usuario (`lib/db/client.ts`), de modo que RLS y los grants anteriores se aplican igual que a una sesión real. La credencial de base sigue siendo un secreto de servidor con acceso total: un rol dedicado para producción queda como mejora fuera de esta unidad.
+**Cómo accede la app:** desde `0017` (D12), el servidor de Next abre Postgres con `SUPABASE_DB_URL` como `biblib_app`, un usuario propio sin acceso fuera de `biblib`. Ejecuta cada acción en una transacción con el rol `biblib_user` local a la transacción (`set_config('role', 'biblib_user', true)`, equivalente a `set local role`) y los claims del usuario (`lib/db/client.ts`). `biblib_user` tiene en `biblib` lo mismo que `authenticated` y está en todas sus políticas, de modo que RLS y los grants anteriores se aplican igual que a una sesión real. Sin persona, `biblib_app` solo ejecuta las funciones definer del ejecutor, del catálogo y de la purga de portadas, y lleva los trabajos en curso. Detalle, aplicación y vuelta atrás: [Usuario de base de datos](operacion/usuario-de-base.md).
 
 ## Credencial `service_role` (hallazgo de U-QA-01)
 
